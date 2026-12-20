@@ -82,10 +82,14 @@ extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut core::ffi::c_vo
             log_to_file();
             tracing::info!(dir = %plugin_dir().display(), hook = format_args!("{:#08x}", (hook.version)()), "persistent cars: loaded");
             (hook.keyboard_register)(on_key);
+            if let Some(register) = hook.unload_register {
+                register(module, on_unload);
+            }
             (hook.script_register)(module, script_main);
             REGISTERED.store(true, Ordering::Relaxed);
         }
         DLL_PROCESS_DETACH => {
+            mods::unhook();
             if REGISTERED.swap(false, Ordering::Relaxed)
                 && let Some(hook) = vh::get()
             {
@@ -101,6 +105,11 @@ extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut core::ffi::c_vo
         _ => {}
     }
     1
+}
+
+/// Before a reload unloads us (ViceHook 0.10.0+): our one hook comes off first.
+extern "C" fn on_unload() {
+    mods::unhook();
 }
 
 static HELD: Mutex<[bool; 256]> = Mutex::new([false; 256]);

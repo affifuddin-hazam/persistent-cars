@@ -55,6 +55,21 @@ natives! {
     DECOR_GET_BOOL = 0x8E544E68210C0E4F, 0x3CDA3D0;
     GET_ENTITY_MODEL = 0x6DEF2C9A2589560C, 0x3C0A460;
     GET_PLAYERS_LAST_VEHICLE = 0xF4F4E615D069188D, 0x4501530;
+    // Trunk (2026-12-19 traces of the game's trunk script): a car's inventory, its root, the trunk container, items.
+    VEHICLE_INVENTORY = 0xE4281958371DFEEC, 0x3E8A330;
+    INVENTORY_ROOT = 0x3A4F8A203A40DC55, 0x3E8A080;
+    ITEM_IN_SLOT = 0x4DA0A53541FEDA8E, 0x3E8A130;
+    ITEM_CHILD = 0xD4C7C4BB3265B7A0, 0x3E8A3F0;
+    ITEM_COUNT_WITH_GUID = 0xFDC7DDEE3681F2DC, 0x3E8A760;
+    PED_INVENTORY = 0x5C09919CEC2DCB5D, 0x3E8A2D0;
+    MOVE_ITEM = 0x7145869C1D7EF209, 0x3E8B650;
+    MOVE_REQUEST = 0x6B17F62D4AAF7658, 0x3E8AFA0;
+    ADD_REQUEST = 0xD164F9540BA81328, 0x3E89B20;
+    // Makes a car's inventory (the trunk script calls it when you stow on foot into a car that has none yet).
+    MAKE_VEHICLE_INVENTORY = 0x3BA6786D32DAC86E, 0x3E89390;
+    SET_VEHICLE_INDICATOR_LIGHTS = 0x1561A233A564614A, 0x4A938A0;
+    GET_ENTITY_ROTATION = 0x3CD34B701F635079, 0x3C0A7B0;
+    SET_ENTITY_ROTATION = 0x0121BBE16337CEB2, 0x3C14D00;
 }
 
 
@@ -92,6 +107,24 @@ impl Vec3 {
 
     pub(super) fn far(self, o: Vec3) -> f32 {
         ((self.x - o.x).powi(2) + (self.y - o.y).powi(2) + (self.z - o.z).powi(2)).sqrt()
+    }
+}
+
+/// A 4-cell script struct the inventory natives read and write (an item reference: flag, GUID, item hash, ...).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Cells(pub(super) [u64; 4]);
+
+/// The trunk script's move request (a script object of type 0x9D558BEDBAF47087, caught 2026-12-20):
+/// +0 type record*, +8 op, +0x0C reason (u64), +0x14 item GUID struct, +0x24 target container GUID struct,
+/// +0x34 slot hash, +0x38 count.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Request(pub(super) [u32; 128]);
+
+impl Default for Request {
+    fn default() -> Request {
+        Request([0; 128])
     }
 }
 
@@ -135,6 +168,8 @@ one_slot! {
     *mut Vec3 => |v| v as u64;
     *mut Guid => |v| v as u64;
     *mut u64 => |v| v as u64;
+    *mut Cells => |v| v as u64;
+    *mut Request => |v| v as u64;
 }
 impl Argument for Guid {
     fn put(self, to: &mut Vec<u64>) {

@@ -47,9 +47,14 @@ pub struct Hook {
     pub spawn_ped: Option<extern "C" fn(u64, Vector3, f32, *mut [u64; 2]) -> i32>,
     /// `spawnObject(model key, position, out)`: as `spawnPed`, for a prop (no heading).
     pub spawn_object: Option<extern "C" fn(u64, Vector3, *mut [u64; 2]) -> i32>,
+    /// `spawnVehicle(model key, position, heading, out)`: as `spawnPed`, for a vehicle (the game's own create
+    /// native, which a script would call).
+    pub spawn_vehicle: Option<extern "C" fn(u64, Vector3, f32, *mut [u64; 2]) -> i32>,
     /// `mapMarkerAddForEntity(entity, style)` / `mapMarkerRemove(id)` (ViceHook 0.10.0+): the game's own map marker.
     pub marker_add: Option<extern "C" fn(Entity, u32) -> i32>,
     pub marker_remove: Option<extern "C" fn(i32) -> i32>,
+    /// `unloadHandlerRegister(module, handler)` (ViceHook 0.10.0+): runs before a reload unloads us.
+    pub unload_register: Option<extern "C" fn(HMODULE, extern "C" fn())>,
 }
 
 /// ViceHook's `Entity` (sdk/inc/types.h): two 64-bit words, passed by value as the SDK declares it.
@@ -126,11 +131,18 @@ pub fn bind() -> Option<&'static Hook> {
             std::mem::transmute::<*const c_void, extern "C" fn(u64, Vector3, *mut [u64; 2]) -> i32>(f)
         }),
         // SAFETY: as above.
+        spawn_vehicle: get(c"spawnVehicle").map(|f| unsafe {
+            std::mem::transmute::<*const c_void, extern "C" fn(u64, Vector3, f32, *mut [u64; 2]) -> i32>(f)
+        }),
+        // SAFETY: as above.
         marker_add: get(c"mapMarkerAddForEntity")
             .map(|f| unsafe { std::mem::transmute::<*const c_void, extern "C" fn(Entity, u32) -> i32>(f) }),
         // SAFETY: as above.
         marker_remove: get(c"mapMarkerRemove")
             .map(|f| unsafe { std::mem::transmute::<*const c_void, extern "C" fn(i32) -> i32>(f) }),
+        // SAFETY: as above.
+        unload_register: get(c"unloadHandlerRegister")
+            .map(|f| unsafe { std::mem::transmute::<*const c_void, extern "C" fn(HMODULE, extern "C" fn())>(f) }),
     };
     let _ = HOOK.set(hook);
     HOOK.get()

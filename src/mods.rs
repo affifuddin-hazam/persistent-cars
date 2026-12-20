@@ -12,6 +12,7 @@ pub(crate) mod natives;
 mod kept;
 mod requests;
 mod seen;
+mod trunk;
 
 use natives::{Guid, Vec3, native};
 
@@ -22,7 +23,10 @@ struct Cars {
     yours: Vec<Guid>,
     yours_at: Option<Instant>,
     hot_keys: [bool; 7],
+    /// Blinkers: the car they were set on, left and right on, and the two keys held last frame.
+    blink: (Guid, [bool; 2], [bool; 2]),
     travel: Option<Travel>,
+    trunks: trunk::Trunks,
 }
 
 static STATE: Mutex<Option<Cars>> = Mutex::new(None);
@@ -48,7 +52,20 @@ pub unsafe fn start(base: usize) -> bool {
     // SAFETY: the caller's image.
     let direct = unsafe { requests::there(base) };
     // Every native but these few (each used only when found) must be there.
-    const OPTIONAL: [&str; 7] = [
+    const OPTIONAL: [&str; 20] = [
+        "GET_ENTITY_ROTATION",
+        "SET_ENTITY_ROTATION",
+        "SET_VEHICLE_INDICATOR_LIGHTS",
+        "MAKE_VEHICLE_INVENTORY",
+        "ADD_REQUEST",
+        "MOVE_REQUEST",
+        "PED_INVENTORY",
+        "MOVE_ITEM",
+        "VEHICLE_INVENTORY",
+        "INVENTORY_ROOT",
+        "ITEM_IN_SLOT",
+        "ITEM_CHILD",
+        "ITEM_COUNT_WITH_GUID",
         "DECOR_GET_BOOL",
         "DECOR_REMOVE",
         "SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER",
@@ -63,8 +80,15 @@ pub unsafe fn start(base: usize) -> bool {
         return false;
     }
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cars { kept_cars: kept::Kept::from_file(), ..Cars::default() });
+    // SAFETY: the caller's image, checked above.
+    unsafe { trunk::hook(base) };
     tracing::info!(base = format_args!("{base:#x}"), not_found = ?bad, "persistent cars: ready");
     true
+}
+
+/// Takes the trunk hook off (before an unload).
+pub fn unhook() {
+    trunk::unhook();
 }
 
 /// One frame of Persistent Cars, on ViceHook's script fiber.
@@ -309,6 +333,34 @@ fn key_down(vk: usize) -> bool {
     windows || crate::key_held(vk)
 }
 
+impl Cars {
+    /// The blinker keys (U and O by default) turn the left and right blinker of the car you sit in on and off.
+    fn blinkers(&mut self, ped: Guid) {
+        let k = crate::keys::get();
+        let held = [key_down(usize::from(k.blink_left)), key_down(usize::from(k.blink_right))];
+        let (car, mut on, was) = self.blink;
+        self.blink.2 = held;
+        if !natives::has(natives::SET_VEHICLE_INDICATOR_LIGHTS) || car_menu().is_some() {
+            return;
+        }
+        let riding: Guid = native!(natives::GET_VEHICLE_PED_IS_IN, ped, false);
+        if !exists(riding) {
+            return;
+        }
+        if riding != car {
+            on = [false; 2];
+        }
+        for side in 0..2 {
+            if held[side] && !was[side] {
+                on[side] = !on[side];
+                // The game's sides: 1 left, 0 right.
+                let _: () = native!(natives::SET_VEHICLE_INDICATOR_LIGHTS, riding, if side == 0 { 1i32 } else { 0i32 }, on[side]);
+            }
+        }
+        self.blink = (riding, on, held);
+    }
+}
+
 /// How high you are held over a waypoint while its ground loads.
 const LIFT_HEIGHT: f32 = 600.0;
 
@@ -384,8 +436,11 @@ impl Cars {
                 }
             }
             self.hold_yours(now);
+            let cars = self.kept_cars.trunk_cars();
+            self.trunks.tick(&cars, now);
         }
         self.travel(ped, now);
+        self.blinkers(ped);
         let k = crate::keys::get();
         let keys = [k.menu, k.up, k.down, k.left, k.right, k.choose, k.back].map(|vk| key_down(usize::from(vk)));
         let hot = self.hot_keys;

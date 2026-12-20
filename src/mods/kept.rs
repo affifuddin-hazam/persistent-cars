@@ -85,6 +85,8 @@ pub(super) struct Kept {
     /// Vehicles of no kept model standing still near the spots (seen in the same place 3 s apart): spots they are
     /// on are taken, so a kept car parks on another one (2026-12-09: the game parks your Ganado on a kept spot).
     strangers: Vec<Vec3>,
+    /// Kept cars taken this run and when: looked at for 20 s, set upright if they end up on a side or roof.
+    settling: Vec<(Guid, Instant, bool)>,
     /// The last look at those vehicles, and when the next one is due.
     last_look: Vec<Vec3>,
     next_look: Option<Instant>,
@@ -283,7 +285,22 @@ impl Kept {
         for v in &found {
             let model: u64 = native!(natives::GET_ENTITY_MODEL, *v);
             let Some((p, h)) = place_of(*v) else { continue };
-            let Some(i) = (0..self.cars().len()).find(|&i| self.cars()[i].model == model) else { continue };
+            // The kept car itself; else (it is not out) one of its model, each kept car taken once. Matching by model
+            // alone (2026-12-20) tied a second car of a kept model to the kept one, so it could never be kept itself.
+            let parked = self.parked.clone();
+            let cars = self.cars();
+            let own = (0..cars.len()).find(|&i| cars[i].car == Some(*v));
+            let Some(i) = own.or_else(|| {
+                (0..cars.len()).find(|&i| {
+                    let k = &cars[i];
+                    k.model == model && !parked.contains(&i) && k.car.is_none_or(|c| !exists(c))
+                })
+            }) else {
+                continue;
+            };
+            if own.is_none() && found.iter().any(|w| self.cars()[i].car == Some(*w)) {
+                continue;
+            }
             let k = &mut self.cars()[i];
             (k.at, k.heading, k.car) = (p, h, Some(*v));
             self.parked.push(i);
@@ -393,6 +410,11 @@ impl Kept {
         self.slots.as_ref().map_or(0, Vec::len)
     }
 
+    /// Every kept car: a stable key (model and kept spot) and its car in the world, if out. For the trunks.
+    pub(super) fn trunk_cars(&mut self) -> Vec<(String, Option<Guid>)> {
+        self.cars().iter().map(|k| (format!("{:016x}@{:.0},{:.0}", k.model, k.at.x, k.at.y), k.car)).collect()
+    }
+
     pub(super) fn out(&mut self) -> Vec<Guid> {
         self.cars().iter().filter_map(|c| c.car).collect()
     }
@@ -461,6 +483,21 @@ impl Kept {
             return;
         }
         self.next_adopt = Some(now + Duration::from_secs(2));
+        // A kept car just made that tipped over while it settled (it came out on its roof, 2026-12-21): righted.
+        self.settling.retain(|(_, t, _)| now - *t < Duration::from_secs(20));
+        for (car, at, lit) in self.settling.iter_mut() {
+            if !exists(*car) {
+                continue;
+            }
+            upright(*car);
+            // Its lights set up again from its parts once they are on (3 s): a car from our request sometimes had
+            // none, no lights or blinkers (2026-12-21); the game's own rebuild fixed one live.
+            if !*lit && now - *at > Duration::from_secs(3) {
+                *lit = true;
+                let done = requests::rebuild_lights(*car);
+                tracing::info!(done, "mod menu: kept car: lights set up from its parts");
+            }
+        }
         let coming = self.coming.map(|c| c.at);
         // Cars out but not parked yet (you were far away when they were found): parked once you are near.
         // You away from every kept spot: the wait on arrival starts over.
@@ -483,6 +520,13 @@ impl Kept {
             .map(|(i, _)| i)
             .collect();
         for i in blocked {
+            // Only when parking again would take it somewhere else: with no other free slot it came back to the same
+            // spot, so it was un-parked and parked again every 2 s (2026-12-20, a car beside it within BLOCKED).
+            let here = self.cars()[i].car.and_then(place_of).map(|(p, _)| p);
+            let moves = self.set_spot(i).zip(here).is_some_and(|((s, _), p)| distance(s, p) > 2.0);
+            if !moves {
+                continue;
+            }
             tracing::info!(at = i, "mod menu: kept car: another car stands on its spot: moved to a free slot");
             self.parked.retain(|p| *p != i);
         }
@@ -781,6 +825,7 @@ impl Kept {
         // On its wheels on the ground: a car put 0.3 m up stayed hanging there (2026-12-09, "floating").
         let placed: bool = native!(natives::PLACE_ENTITY_ON_GROUND_PROPERLY, car, false);
         let () = native!(natives::ACTIVATE_PHYSICS, car);
+        upright(car);
         let z = place_of(car).map_or(0.0, |(p, _)| p.z);
         tracing::info!(at, placed, z, "mod menu: kept car: set on the ground");
         self.parked.push(at);
@@ -788,11 +833,13 @@ impl Kept {
 
     /// Every other vehicle of `model` within 30 m of `spot` but `keep`: deleted.
     fn delete_copies(&mut self, model: u64, spot: Vec3, keep: Guid) {
+        // Never another kept car of the same model (two kept cars may share a model).
+        let kept = self.out();
         let others: Vec<Guid> = super::seen::pool_vehicles()
             .into_iter()
             .filter(|(m, at, _)| *m == model && distance(*at, spot) < COPY_RANGE)
             .filter_map(|(_, _, object)| requests::guid_of(object))
-            .filter(|g| *g != keep)
+            .filter(|g| *g != keep && !kept.contains(g))
             .collect();
         let gone = others.iter().filter(|c| super::delete_vehicle(**c)).count();
         if !others.is_empty() {
@@ -829,6 +876,10 @@ impl Kept {
         let mine: Guid = native!(natives::GET_VEHICLE_PED_IS_IN, me, false);
         let you = place_of(me).map(|(at, _)| at);
         let pool = super::seen::pool_vehicles();
+        // Never another kept car of the same model (two kept cars may share a model).
+        let kept = self.out();
+        // Each copy once: two kept cars of one model both found the same copy (it was counted twice, 2026-12-21).
+        let mut seen: Vec<Guid> = Vec::new();
         let (mut gone, mut stayed) = (0, 0);
         for i in 0..self.cars().len() {
             let Some((spot, _)) = self.slot(i) else { continue };
@@ -841,7 +892,7 @@ impl Kept {
                     *m == model && (distance(*at, spot) < COPY_RANGE || you.is_some_and(|y| distance(*at, y) < COPY_RANGE))
                 })
                 .filter_map(|(_, at, object)| requests::guid_of(*object).map(|g| (distance(*at, spot), g)))
-                .filter(|(_, g)| Some(*g) != keep && *g != mine)
+                .filter(|(_, g)| Some(*g) != keep && *g != mine && !kept.contains(g))
                 .collect();
             copies.sort_by(|a, b| a.0.total_cmp(&b.0));
             // With no kept one out, the nearest stays as the kept car.
@@ -850,6 +901,10 @@ impl Kept {
                 self.take(i, first);
             }
             for (_, copy) in copies {
+                if seen.contains(&copy) {
+                    continue;
+                }
+                seen.push(copy);
                 let there = exists(copy);
                 let model_now: u64 = native!(natives::GET_ENTITY_MODEL, copy);
                 let deleted = super::delete_vehicle(copy);
@@ -930,6 +985,7 @@ impl Kept {
         }
         self.failed.retain(|&i| i != at);
         self.remember_id(at, car);
+        self.settling.push((car, Instant::now(), false));
         tracing::info!(at, fitted, "mod menu: kept car: found on its spot, it is the kept one");
     }
 
@@ -945,4 +1001,19 @@ impl Kept {
         }
         say(format!("A kept car {why}"));
     }
+}
+
+/// Sets `car` back on its wheels when it lies on its side or roof (a car from the create native came out flipped,
+/// 2026-12-21), keeping which way it faces.
+fn upright(car: Guid) {
+    if !natives::has(natives::GET_ENTITY_ROTATION) || !natives::has(natives::SET_ENTITY_ROTATION) {
+        return;
+    }
+    let r: Vec3 = native!(natives::GET_ENTITY_ROTATION, car, 2i32);
+    if r.x.abs() < 0.6 && r.y.abs() < 0.6 {
+        return;
+    }
+    let () = native!(natives::SET_ENTITY_ROTATION, car, Vec3::new(0.0, 0.0, r.z), 2i32, true);
+    let _: bool = native!(natives::PLACE_ENTITY_ON_GROUND_PROPERLY, car, false);
+    tracing::info!(roll = r.y, pitch = r.x, "mod menu: kept car: was on its side or roof, set upright");
 }

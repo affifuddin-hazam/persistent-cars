@@ -14,6 +14,9 @@ pub(crate) struct Keys {
     pub right: u8,
     pub choose: u8,
     pub back: u8,
+    /// Left and right blinker of the car you sit in.
+    pub blink_left: u8,
+    pub blink_right: u8,
 }
 
 const DEFAULTS: Keys = Keys {
@@ -24,14 +27,16 @@ const DEFAULTS: Keys = Keys {
     right: 0x27,
     choose: 0x0D,
     back: 0x08,
+    blink_left: b'U',
+    blink_right: b'O',
 };
 
 /// The ini's names, in the order they are written.
-const NAMES: [&str; 7] = ["menu", "up", "down", "left", "right", "choose", "back"];
+const NAMES: [&str; 9] = ["menu", "up", "down", "left", "right", "choose", "back", "blink_left", "blink_right"];
 
 impl Keys {
     fn get(&self, i: usize) -> u8 {
-        [self.menu, self.up, self.down, self.left, self.right, self.choose, self.back][i]
+        [self.menu, self.up, self.down, self.left, self.right, self.choose, self.back, self.blink_left, self.blink_right][i]
     }
     fn set(&mut self, i: usize, vk: u8) {
         let slot = [
@@ -42,6 +47,8 @@ impl Keys {
             &mut self.right,
             &mut self.choose,
             &mut self.back,
+            &mut self.blink_left,
+            &mut self.blink_right,
         ];
         *slot.into_iter().nth(i).expect("a key") = vk;
     }
@@ -141,7 +148,7 @@ fn load() -> Keys {
             None => tracing::warn!(key = name.trim(), value = value.trim(), "keys: not a key name, default kept"),
         }
     }
-    let groups: [&[usize]; 1] = [&[0, 1, 2, 3, 4, 5, 6]];
+    let groups: [&[usize]; 1] = [&[0, 1, 2, 3, 4, 5, 6, 7, 8]];
     for group in groups {
         for (a, &i) in group.iter().enumerate() {
             for &j in &group[a + 1..] {

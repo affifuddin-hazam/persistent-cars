@@ -37,9 +37,12 @@ impl VehicleRequest {
         put(0x24, &at.y.to_le_bytes());
         put(0x28, &at.z.to_le_bytes());
         put(0x30, &heading.to_le_bytes());
+        // As the game's own script calls fill it (ViceHook's spawnVehicle: flags 0x10100 at +0x38, -1.0 at +0x54).
+        // The older fill (+0x3A and +0x45 set, 3.0 at +0x54) made a motorcycle whose light never came on (2026-12-20:
+        // a bike from ViceHook's spawn lit with the same parts and the same kept-car natives).
+        put(0x39, &[1]);
         put(0x3A, &[1]);
-        put(0x45, &[1]);
-        put(0x54, &3.0f32.to_le_bytes());
+        put(0x54, &(-1.0f32).to_le_bytes());
         // Room for nine parts, none in it; where they are (0x68) is set once the request stays where it is.
         put(0x60, &9u32.to_le_bytes());
         put(0xB4, &(-1i32).to_le_bytes());
@@ -206,6 +209,7 @@ pub(super) fn fit_parts(car: Guid, wanted: &[u32]) -> usize {
         return 0;
     }
     // The stock parts the kept car did not have come off first, so a fitted part never sits beside the stock one.
+    // (Leaving them on, 2026-12-19, put a stock livery under the custom one and re-added trunk loot every load.)
     for &key in have.iter().filter(|k| **k != 0 && !wanted.contains(k)) {
         // SAFETY: as below.
         unsafe {
@@ -261,4 +265,41 @@ pub(super) fn remove_tracker(car: Guid) -> Result<&'static str, &'static str> {
     }
     tracing::info!(name, "mod menu: tracker removed");
     Ok(name)
+}
+
+/// The game's own rebuild of a car's light component from its parts (0x3D40780; the game runs it when a part
+/// changes). A car made with [`vehicle`] sometimes came out with that component empty: no lights, no blinkers
+/// (2026-12-21); this fills it. Whether it ran.
+pub(super) fn rebuild_lights(car: Guid) -> bool {
+    const REBUILD: Direct = Direct(
+        0x3D4_0780,
+        [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x48, 0x83, 0xE0, 0xF0],
+    );
+    let alive: bool = super::natives::native!(super::natives::DOES_ENTITY_EXIST, car);
+    if !alive {
+        return false;
+    }
+    let base = natives::base();
+    // SAFETY: offsets in the mapped image.
+    let there = unsafe { std::slice::from_raw_parts((base + REBUILD.0) as *const u8, 20) } == REBUILD.1;
+    if !there {
+        return false;
+    }
+    // SAFETY: the game's own functions (VEHICLE_OF was checked at start; the getter is the blinker native's).
+    unsafe {
+        let vehicle_of: unsafe extern "C" fn(*const Guid) -> usize = std::mem::transmute(base + VEHICLE_OF.0);
+        let r = vehicle_of(&car);
+        let number = if r == 0 { 0 } else { read_u32(r + 0x9C).unwrap_or(0) };
+        if number == 0 {
+            return false;
+        }
+        let get: unsafe extern "C" fn(u32) -> usize = std::mem::transmute(base + 0x4E9_DBE0);
+        let comp = get(number);
+        if comp == 0 {
+            return false;
+        }
+        let f: unsafe extern "C" fn(usize) = std::mem::transmute(base + REBUILD.0);
+        f(comp);
+    }
+    true
 }

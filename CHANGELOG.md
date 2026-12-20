@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.0
+
+- **Stash bags stay in the trunk.** A stash bag (with its money) stowed in a kept car is still in its trunk after you
+  load in again, ready to open from outside without getting in first.
+- **Lights and blinkers fixed.** Some kept cars came back with dead headlights and blinkers; each kept car now has its
+  lights set up again from its parts once it is back.
+- **Blinkers on U and O.** Left and right blinker of the car you sit in; press both for hazards. Change them in the ini
+  (`blink_left`, `blink_right`).
+- **Two of the same model.** You can keep two cars of one model, each with its own row; neither is taken for a copy
+  of the other.
+- A kept car that comes out on its side or roof is set back on its wheels.
+- A kept car no longer gets moved again and again when another car stands next to its slot.
+- Remove extra copies counts each copy once.
+- Guns in the trunk aren't kept yet: that's the next update.
+
 ## v1.0.0
 
 First release.
