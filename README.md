@@ -18,6 +18,8 @@
   you are in one) or **Bring it here**.
 - **Stash bags stay in the trunk.** A stash bag stowed in a kept car, money and all, is still in its trunk when you
   load in again. Open the trunk from outside; no need to get in first.
+- **LOADOUT at the trunk** (from v1.2.0, not released yet). Open a kept car's trunk and the game's own weapon wheel button
+  is there, as at its personal cars.
 - **Blinkers.** U and O work the left and right blinker of the car you sit in (both for hazards).
 - **Copies cleaned up.** Remove extra copies deletes doubles of your kept cars the game or a reload left behind.
 - **Registered cars are the game's.** A car registered to your garage can't be kept too, so the game and the mod never
@@ -84,8 +86,7 @@ and Persistent Bodyguard F3.
 - The menu says "Safehouse", not the safehouse's name: the game gives no names a mod can read. Names are planned.
 - Show on map puts the game's marker on the car; the game has no way for a mod to set a waypoint.
 - Paint isn't saved yet: only what the game keeps as car parts.
-- Guns stowed in a kept car's trunk aren't kept yet (only stash bags): planned for the next update. Take guns out of a
-  kept car before you quit.
+- Guns left in a kept car's trunk aren't kept yet (only stash bags). Take them out before you quit.
 - Two items stowed within the same couple of seconds may be saved together; stow one at a time.
 - Teleport there and Bring it here are lightly tested.
 

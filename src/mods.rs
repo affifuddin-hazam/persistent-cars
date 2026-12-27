@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod natives;
 mod kept;
+mod loadout;
 mod requests;
 mod seen;
 mod trunk;
@@ -27,6 +28,7 @@ struct Cars {
     blink: (Guid, [bool; 2], [bool; 2]),
     travel: Option<Travel>,
     trunks: trunk::Trunks,
+    loadouts: loadout::Loadouts,
 }
 
 static STATE: Mutex<Option<Cars>> = Mutex::new(None);
@@ -52,7 +54,9 @@ pub unsafe fn start(base: usize) -> bool {
     // SAFETY: the caller's image.
     let direct = unsafe { requests::there(base) };
     // Every native but these few (each used only when found) must be there.
-    const OPTIONAL: [&str; 20] = [
+    const OPTIONAL: [&str; 22] = [
+        "GET_TRANSPORT_CONFIG_FLAG",
+        "SET_TRANSPORT_CONFIG_FLAG",
         "GET_ENTITY_ROTATION",
         "SET_ENTITY_ROTATION",
         "SET_VEHICLE_INDICATOR_LIGHTS",
@@ -438,6 +442,8 @@ impl Cars {
             self.hold_yours(now);
             let cars = self.kept_cars.trunk_cars();
             self.trunks.tick(&cars, now);
+            let out = self.kept_cars.out();
+            self.loadouts.tick(&out, now);
         }
         self.travel(ped, now);
         self.blinkers(ped);

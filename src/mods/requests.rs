@@ -18,9 +18,85 @@ const CREATE_VEHICLE: Direct = Direct(
 /// # Safety
 /// `base` is the title's mapped image, of 1.0.2.1.
 pub(super) unsafe fn there(base: usize) -> bool {
-    let directs = [CREATE_VEHICLE, MAKE_REF, VEHICLE_OF, DELETE_PREPARE, DELETE_DESTROY, PART_HOLDER, ADD_PART, REMOVE_PART];
-    // SAFETY: offsets in the mapped image's `.text`.
-    directs.iter().all(|d| unsafe { std::slice::from_raw_parts((base + d.0) as *const u8, d.1.len()) } == d.1)
+    let directs = [
+        ("CREATE_VEHICLE", CREATE_VEHICLE),
+        ("MAKE_REF", MAKE_REF),
+        ("VEHICLE_OF", VEHICLE_OF),
+        ("DELETE_PREPARE", DELETE_PREPARE),
+        ("DELETE_DESTROY", DELETE_DESTROY),
+        ("PART_HOLDER", PART_HOLDER),
+        ("ADD_PART", ADD_PART),
+        ("REMOVE_PART", REMOVE_PART),
+    ];
+    let mut ok = true;
+    for (name, d) in directs {
+        // SAFETY: offsets in the mapped image's `.text`.
+        let now = unsafe { std::slice::from_raw_parts((base + d.0) as *const u8, d.1.len()) };
+        match starts_as(now, &d.1) {
+            Start::Same => {}
+            Start::Hooked(n) => {
+                // Another mod's hook on its first bytes (v1.1.1: "the game's code is not what it should be" with other
+                // mods in): the rest is the game's, and a call goes through that hook as the game's own calls do.
+                tracing::info!(name, hook_bytes = n, first = ?&now[..n.min(now.len())], "persistent cars: a game function is hooked by another mod: used through its hook");
+            }
+            Start::Other => {
+                tracing::warn!(name, found = ?now, "persistent cars: a game function is not what it should be");
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+/// How a function's first bytes compare with the game's own.
+#[derive(Debug, PartialEq, Eq)]
+enum Start {
+    Same,
+    /// Another mod's jump over its first `n` bytes, the rest the game's.
+    Hooked(usize),
+    Other,
+}
+
+fn starts_as(now: &[u8], game: &[u8]) -> Start {
+    if now == game {
+        return Start::Same;
+    }
+    // The jumps hooks put there: jmp rel32 (5), jmp [rip+0] + address (14), mov rax, imm64; jmp rax (12).
+    let hook = match now {
+        [0xE9, ..] => Some(5),
+        [0xFF, 0x25, 0, 0, 0, 0, ..] => Some(14),
+        [0x48, 0xB8, _, _, _, _, _, _, _, _, 0xFF, 0xE0, ..] => Some(12),
+        _ => None,
+    };
+    match hook {
+        // At least 4 of the game's own bytes left after it, all as they should be (a hook may leave the instruction it
+        // cut through as int3 / nop: those bytes are skipped up to the next 4 that match).
+        Some(n) if n + 4 <= game.len() => {
+            let rest_ok = (n..game.len() - 3).any(|from| now[from..] == game[from..]);
+            if rest_ok { Start::Hooked(n) } else { Start::Other }
+        }
+        _ => Start::Other,
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn a_hook_over_the_first_bytes_is_told_apart() {
+        let game = CREATE_VEHICLE.1;
+        assert_eq!(starts_as(&game, &game), Start::Same);
+        let mut jmp = game;
+        jmp[..5].copy_from_slice(&[0xE9, 1, 2, 3, 4]);
+        assert_eq!(starts_as(&jmp, &game), Start::Hooked(5));
+        let mut abs = game;
+        abs[..14].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(starts_as(&abs, &game), Start::Hooked(14));
+        let mut other = game;
+        other[15] ^= 0xFF;
+        assert_eq!(starts_as(&other, &game), Start::Other);
+    }
 }
 
 /// What [`CREATE_VEHICLE`] is given (0xC0 bytes; only what is not zero is named).

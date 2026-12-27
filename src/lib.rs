@@ -80,7 +80,7 @@ extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut core::ffi::c_vo
                 return 1;
             }
             log_to_file();
-            tracing::info!(dir = %plugin_dir().display(), hook = format_args!("{:#08x}", (hook.version)()), "persistent cars: loaded");
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), dir = %plugin_dir().display(), hook = format_args!("{:#08x}", (hook.version)()), "persistent cars: loaded");
             (hook.keyboard_register)(on_key);
             if let Some(register) = hook.unload_register {
                 register(module, on_unload);

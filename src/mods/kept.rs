@@ -27,6 +27,24 @@ const ADOPT_RANGE: f32 = 150.0;
 const SETTLE: Duration = Duration::from_secs(12);
 /// A spot with another car standing within this of it (centre to centre) is taken: a kept car goes elsewhere.
 const BLOCKED: f32 = 2.5;
+/// A car you get into this near a missing kept car's own spot is the game's copy of it; anywhere else it is
+/// somebody else's (2026-12-22: a stranger's car of a kept model got the kept car's mods).
+const OWN_SPOT: f32 = 6.0;
+
+/// Whether the car you just got into is the missing kept car of its model: the very same vehicle (its unique id), or
+/// one that stood on that kept car's own spot (`metres` from it; none: no spot was set).
+fn is_the_kept_one(same_vehicle: bool, metres: Option<f32>) -> bool {
+    same_vehicle || metres.is_some_and(|m| m < OWN_SPOT)
+}
+
+/// Kept car `gone` was forgotten: the ones after it move up one.
+fn moved_up(i: usize, gone: usize) -> Option<usize> {
+    match i.cmp(&gone) {
+        std::cmp::Ordering::Less => Some(i),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(i - 1),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct KeptCar {
@@ -112,7 +130,8 @@ pub(super) struct Kept {
     parked: Vec<usize>,
     /// A kept car asked for with Bring it here (Persistent Cars): it is made beside you, not on its slot.
     summon: Option<(usize, Vec3, f32)>,
-
+    /// Cars you got into that are not kept ones: never taken for one, wherever you leave them (Keep still keeps them).
+    others: Vec<Guid>,
 }
 
 /// Which vehicle is each kept car, in this game process: "pid<TAB>kept car<TAB>entity number" lines.
@@ -263,6 +282,11 @@ impl Kept {
         }
         let count = cars.len();
         save(cars);
+        self.others.retain(|o| *o != car);
+        // Known by its unique id from now on (after a mod reload it is found by that, not by its model).
+        if let Some(i) = self.cars().iter().position(|c| c.car == Some(car)) {
+            self.remember_id(i, car);
+        }
         make_yours(car);
         Ok(format!("Kept: it comes back right here every time you load in ({count} kept)"))
     }
@@ -288,8 +312,12 @@ impl Kept {
             // The kept car itself; else (it is not out) one of its model, each kept car taken once. Matching by model
             // alone (2026-12-20) tied a second car of a kept model to the kept one, so it could never be kept itself.
             let parked = self.parked.clone();
+            let others = self.others.clone();
             let cars = self.cars();
             let own = (0..cars.len()).find(|&i| cars[i].car == Some(*v));
+            if own.is_none() && others.contains(v) {
+                continue;
+            }
             let Some(i) = own.or_else(|| {
                 (0..cars.len()).find(|&i| {
                     let k = &cars[i];
@@ -354,6 +382,12 @@ impl Kept {
         let at = at.ok_or("This car is not one you keep")?;
         cars.remove(at);
         save(cars);
+        // The lists that go by place in the list follow (a later car would answer to the wrong id).
+        self.parked = self.parked.iter().filter_map(|i| moved_up(*i, at)).collect();
+        let live = self.live_ids();
+        *live = live.iter().filter_map(|(i, id)| moved_up(*i, at).map(|i| (i, *id))).collect();
+        self.save_live();
+        self.summon = None;
         self.failed.clear();
         self.coming = None;
         Ok("Forgotten: it won't come back".into())
@@ -556,12 +590,17 @@ impl Kept {
                 self.take(at, car);
                 continue;
             }
-            let out = self.out();
+            // Asked for beside you: it is being made there, a parked car of its model there is somebody else's.
+            if self.summon.is_some_and(|(s, _, _)| s == at) {
+                continue;
+            }
+            let out = self.not_these();
+            let range = self.search_range(at);
             // Only a car standing still on (or by) this kept car's own parking spot: the game's own copy of it. Never
             // traffic of the same model passing you (2026-12-17: a driven Jugular became the kept one, its marker and
             // distance followed a stranger's car).
             let Some((home, _)) = self.slot(at).filter(|(h, _)| distance(*h, mine) < ADOPT_RANGE) else { continue };
-            for (_, _, object) in around.iter().filter(|(m, spot, _)| *m == model && distance(*spot, home) < SEARCH) {
+            for (_, _, object) in around.iter().filter(|(m, spot, _)| *m == model && distance(*spot, home) < range) {
                 let Some(car) = requests::guid_of(*object).filter(|c| !out.contains(c)) else { continue };
                 let speed: f32 = native!(natives::GET_ENTITY_SPEED, car);
                 if speed > 0.5 {
@@ -581,20 +620,39 @@ impl Kept {
         }
     }
 
-    /// The car you are in, when it is a kept model whose kept car is not out (it did not come at load, or the game
-    /// let it go): that car becomes the kept one, so its parts are followed and saved from now on. Saved parts, if
-    /// any, are fitted first, so a second car of that model gets the kept car's mods rather than wiping them.
+    /// The car you are in, when it is a missing kept car (it did not come at load, or its handle was lost): its parts
+    /// are followed and saved from now on. Told by the vehicle itself, not its model: any other car of a kept model
+    /// is somebody else's and stays as it is. Decided once, when you are first seen in it, so driving somebody
+    /// else's car onto a kept spot does not make it the kept one.
     fn ride(&mut self, me: Guid) {
         let car: Guid = native!(natives::GET_VEHICLE_PED_IS_IN, me, false);
         let Some(car) = car.some() else { return };
-        if self.out().contains(&car) {
+        if self.others.contains(&car) || self.out().contains(&car) {
             return;
         }
         let model: u64 = native!(natives::GET_ENTITY_MODEL, car);
         let coming = self.coming.map(|c| c.at);
-        let Some(at) = self.cars().iter().enumerate().position(|(i, c)| {
-            c.model == model && Some(i) != coming && c.car.is_none_or(|k| !exists(k))
-        }) else {
+        let missing: Vec<usize> = (0..self.cars().len())
+            .filter(|&i| {
+                let c = &self.cars()[i];
+                c.model == model && Some(i) != coming && c.car.is_none_or(|k| !exists(k))
+            })
+            .collect();
+        let here = place_of(car).map(|(p, _)| p);
+        let by_id = missing.iter().copied().find(|&i| self.by_id(i) == Some(car));
+        let from_spot = |k: &Kept, i: usize| {
+            let asked = k.summon.is_some_and(|(s, _, _)| s == i);
+            k.set_spot(i).filter(|_| !asked).zip(here).map(|((s, _), h)| distance(s, h))
+        };
+        let found = by_id.or_else(|| missing.iter().copied().find(|&i| is_the_kept_one(false, from_spot(self, i))));
+        let Some(at) = found else {
+            if !missing.is_empty() {
+                tracing::info!(model = format_args!("{model:#018x}"), "mod menu: kept car: you are in another car of its model: left as it is");
+            }
+            if self.others.len() >= 64 {
+                self.others.retain(|c| exists(*c));
+            }
+            self.others.push(car);
             return;
         };
         let parts = self.cars()[at].parts.clone();
@@ -606,7 +664,21 @@ impl Kept {
         (k.car, k.seen) = (Some(car), true);
         self.failed.retain(|&i| i != at);
         self.remember_id(at, car);
-        tracing::info!(at, "mod menu: kept car: you are in one of its model, it is the kept one now");
+        tracing::info!(at, by_id = by_id.is_some(), "mod menu: kept car: you are in it");
+    }
+
+    /// Vehicles never taken for a missing kept car: the kept ones out, and other people's you got into.
+    fn not_these(&mut self) -> Vec<Guid> {
+        let mut all = self.out();
+        all.extend(&self.others);
+        all
+    }
+
+    /// How far around kept car `i`'s place the game's copy of it is looked for: near a spot you set, the parking
+    /// around it; elsewhere (beside you, by the road where you left it) only that very place.
+    fn search_range(&self, i: usize) -> f32 {
+        let asked = self.summon.is_some_and(|(s, _, _)| s == i);
+        if !asked && self.set_spot(i).is_some() { SEARCH } else { OWN_SPOT }
     }
 
     /// Every few seconds: the parts of the kept cars that are out, saved when they change (a mod shop, ...).
@@ -735,7 +807,8 @@ impl Kept {
                 }
                 return;
             }
-            if let Some(car) = self.standing(kept.model, spot) {
+            let range = self.search_range(at);
+            if let Some(car) = self.standing(kept.model, spot, range) {
                 self.take(at, car);
                 let () = native!(natives::RELEASE_MODEL, kept.model);
                 self.coming = None;
@@ -769,8 +842,11 @@ impl Kept {
                 return;
             }
             // One of that model already standing there (the game's own, a new game process): taken over.
-            if let Some((spot, _)) = self.slot(at)
-                && let Some(car) = self.standing(model, spot)
+            // (Not when asked for beside you: a car of its model there is somebody else's.)
+            let range = self.search_range(at);
+            if self.summon.is_none_or(|(s, _, _)| s != at)
+                && let Some((spot, _)) = self.slot(at)
+                && let Some(car) = self.standing(model, spot, range)
             {
                 self.take(at, car);
                 return;
@@ -834,7 +910,7 @@ impl Kept {
     /// Every other vehicle of `model` within 30 m of `spot` but `keep`: deleted.
     fn delete_copies(&mut self, model: u64, spot: Vec3, keep: Guid) {
         // Never another kept car of the same model (two kept cars may share a model).
-        let kept = self.out();
+        let kept = self.not_these();
         let others: Vec<Guid> = super::seen::pool_vehicles()
             .into_iter()
             .filter(|(m, at, _)| *m == model && distance(*at, spot) < COPY_RANGE)
@@ -847,14 +923,14 @@ impl Kept {
         }
     }
 
-    /// A vehicle of `model` within [`SEARCH`] of `spot` that isn't another kept car's, nearest first, found in the
+    /// A vehicle of `model` within `range` of `spot` that isn't another kept car's, nearest first, found in the
     /// game's vehicle pool (the closest-vehicle native never found these cars). Copies of it right on the spot
     /// (duplicates from earlier runs) are deleted.
-    fn standing(&mut self, model: u64, spot: Vec3) -> Option<Guid> {
-        let out = self.out();
+    fn standing(&mut self, model: u64, spot: Vec3, range: f32) -> Option<Guid> {
+        let out = self.not_these();
         let mut here: Vec<(f32, Guid)> = super::seen::pool_vehicles()
             .into_iter()
-            .filter(|(m, at, _)| *m == model && distance(*at, spot) < SEARCH)
+            .filter(|(m, at, _)| *m == model && distance(*at, spot) < range)
             .filter_map(|(_, at, object)| requests::guid_of(object).map(|g| (distance(at, spot), g)))
             .filter(|(_, g)| !out.contains(g))
             .collect();
@@ -895,10 +971,17 @@ impl Kept {
                 .filter(|(_, g)| Some(*g) != keep && *g != mine && !kept.contains(g))
                 .collect();
             copies.sort_by(|a, b| a.0.total_cmp(&b.0));
-            // With no kept one out, the nearest stays as the kept car.
-            if keep.is_none() && !copies.is_empty() {
-                let (_, first) = copies.remove(0);
-                self.take(i, first);
+            // With no kept one out, the one on its spot stays as the kept car; none there: which of them is a copy
+            // and which somebody else's can't be told, so they are left alone.
+            if keep.is_none() {
+                let range = self.search_range(i);
+                match copies.iter().position(|(d, g)| *d < range && !self.others.contains(g)) {
+                    Some(n) => {
+                        let (_, first) = copies.remove(n);
+                        self.take(i, first);
+                    }
+                    None => continue,
+                }
             }
             for (_, copy) in copies {
                 if seen.contains(&copy) {
@@ -949,7 +1032,8 @@ impl Kept {
     /// Kept car `at`'s own vehicle by its unique id, if it is still in the world (this game process).
     fn by_id(&mut self, at: usize) -> Option<Guid> {
         let id = self.live_ids().iter().find(|(i, _)| *i == at).map(|(_, id)| *id)?;
-        let found = super::seen::pool_vehicles_with_ids().into_iter().find(|(_, _, _, e)| *e == id)?;
+        let model = self.cars().get(at)?.model;
+        let found = super::seen::pool_vehicles_with_ids().into_iter().find(|(m, _, _, e)| *e == id && *m == model)?;
         requests::guid_of(found.2)
     }
 
@@ -1016,4 +1100,26 @@ fn upright(car: Guid) {
     let () = native!(natives::SET_ENTITY_ROTATION, car, Vec3::new(0.0, 0.0, r.z), 2i32, true);
     let _: bool = native!(natives::PLACE_ENTITY_ON_GROUND_PROPERLY, car, false);
     tracing::info!(roll = r.y, pitch = r.x, "mod menu: kept car: was on its side or roof, set upright");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_your_own_car_is_the_kept_one() {
+        // Somebody else's car of the same model, far from the kept car's spot, or with no spot set.
+        assert!(!is_the_kept_one(false, Some(2800.0)));
+        assert!(!is_the_kept_one(false, Some(15.0)));
+        assert!(!is_the_kept_one(false, None));
+        // The kept car itself, wherever it is; the game's copy on its spot.
+        assert!(is_the_kept_one(true, None));
+        assert!(is_the_kept_one(true, Some(2800.0)));
+        assert!(is_the_kept_one(false, Some(1.0)));
+    }
+
+    #[test]
+    fn forgetting_a_car_moves_the_later_ones_up() {
+        assert_eq!([0, 1, 2, 3].map(|i| moved_up(i, 1)), [Some(0), None, Some(1), Some(2)]);
+    }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.0 (not released yet)
+
+- **LOADOUT at a kept car's trunk.** Open the trunk and the game's own weapon wheel button is there, as it is at the
+  game's personal cars. It takes the place of Stow Longarms at those cars.
+- **Only your own car is the kept one.** Getting into somebody else's car of a model you keep no longer puts your kept
+  car's mods on it, or saves its parts over yours.
+- **Works beside other mods that hook the same game functions.** The mod used to turn itself off then ("the game's code
+  is not what it should be"). If it still has to, the log now names the function.
+- Forgetting a car no longer mixes up the cars after it in the list.
+
 ## v1.1.0
 
 - **Stash bags stay in the trunk.** A stash bag (with its money) stowed in a kept car is still in its trunk after you
