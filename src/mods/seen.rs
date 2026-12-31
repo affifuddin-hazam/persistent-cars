@@ -28,6 +28,35 @@ pub(super) fn pool_vehicles() -> Vec<(u64, natives::Vec3, usize)> {
 
 /// The vehicles in the pool with their entity numbers (the game's ECS id at +0x9C: unique while the game runs).
 pub(super) fn pool_vehicles_with_ids() -> Vec<(u64, natives::Vec3, usize, u32)> {
+    pool_vehicles_and_sizes().into_iter().map(|v| (v.model, v.at, v.object, v.id)).collect()
+}
+
+/// A vehicle in the pool.
+pub(super) struct Seen {
+    pub(super) model: u64,
+    pub(super) at: natives::Vec3,
+    pub(super) object: usize,
+    pub(super) id: u32,
+    /// The low and the high corner of its model's box, from its middle (x right, y front, z up).
+    pub(super) size: Option<[natives::Vec3; 2]>,
+}
+
+/// The box of a model: +0x30 and +0x40 of its entry, where GET_MODEL_DIMENSIONS (`0x140 20A1740`) reads it. `None` when
+/// it is not one a vehicle can have.
+fn box_of(entry: usize) -> Option<[natives::Vec3; 2]> {
+    let b = super::read::<32>(entry + 0x30)?;
+    let f = |i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    a_vehicles_box([natives::Vec3::new(f(0), f(4), f(8)), natives::Vec3::new(f(16), f(20), f(24))])
+}
+
+pub(super) fn a_vehicles_box(b: [natives::Vec3; 2]) -> Option<[natives::Vec3; 2]> {
+    let [low, high] = b;
+    let has = |l: f32, h: f32, least: f32, most: f32| l < 0.0 && h > 0.0 && (least..most).contains(&(h - l));
+    (low.finite() && high.finite() && has(low.x, high.x, 0.2, 6.0) && has(low.y, high.y, 0.8, 30.0) && (0.3..8.0).contains(&(high.z - low.z))).then_some(b)
+}
+
+/// The vehicles in the pool and how big they are.
+pub(super) fn pool_vehicles_and_sizes() -> Vec<Seen> {
     let base = natives::base();
     let Some(pool) = read_u64(base + WORLD_POOLS + VEHICLE_WORLD * 8).map(|p| p as usize).filter(|p| *p != 0) else {
         return Vec::new();
@@ -71,7 +100,23 @@ pub(super) fn pool_vehicles_with_ids() -> Vec<(u64, natives::Vec3, usize, u32)> 
         let f = |i: usize| f32::from_le_bytes([packed[i], packed[i + 1], packed[i + 2], packed[i + 3]]);
         let (sx, sy) = (i16::from_le_bytes([packed[12], packed[13]]), i16::from_le_bytes([packed[14], packed[15]]));
         let at = natives::Vec3 { x: f(0) + 32.0 * f32::from(sx), y: f(4) + 32.0 * f32::from(sy), z: f(8), w: 0.0 };
-        models.push((model, at, object, id));
+        models.push(Seen { model, at, object, id, size: box_of(entry) });
     }
     models
+}
+
+#[cfg(test)]
+mod tests {
+    use super::a_vehicles_box;
+    use super::natives::Vec3;
+
+    #[test]
+    fn only_a_box_a_vehicle_can_have() {
+        let v = Vec3::new;
+        assert!(a_vehicles_box([v(-0.97, -2.4, -0.6), v(0.97, 2.4, 0.75)]).is_some());
+        assert!(a_vehicles_box([v(-0.3, -1.0, -0.5), v(0.3, 1.0, 0.6)]).is_some(), "a bike");
+        for bad in [[v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0)], [v(0.97, 2.4, 0.75), v(-0.97, -2.4, -0.6)], [v(f32::NAN, -2.0, -1.0), v(1.0, 2.0, 1.0)], [v(-900.0, -2.0, -1.0), v(900.0, 2.0, 1.0)]] {
+            assert!(a_vehicles_box(bad).is_none(), "{bad:?}");
+        }
+    }
 }

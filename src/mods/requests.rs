@@ -35,7 +35,7 @@ pub(super) unsafe fn there(base: usize) -> bool {
         match starts_as(now, &d.1) {
             Start::Same => {}
             Start::Hooked(n) => {
-                // Another mod's hook on its first bytes (v1.1.1: "the game's code is not what it should be" with other
+                // Another mod's hook on its first bytes (up to v1.1.0: "the game's code is not what it should be" with other
                 // mods in): the rest is the game's, and a call goes through that hook as the game's own calls do.
                 tracing::info!(name, hook_bytes = n, first = ?&now[..n.min(now.len())], "persistent cars: a game function is hooked by another mod: used through its hook");
             }
@@ -84,6 +84,17 @@ mod start_tests {
     use super::*;
 
     #[test]
+    fn a_car_is_asked_for_by_its_model_or_by_a_version_of_the_games() {
+        let at = Vec3 { x: 1.0, y: 2.0, z: 3.0, w: 0.0 };
+        let plain = VehicleRequest::new(0xC5DF_EB18_0225_A12A, None, at, 0.5).0;
+        let own = VehicleRequest::new(0xC5DF_EB18_0225_A12A, Some(0x1F50_0350), at, 0.5).0;
+        assert_eq!((&plain[..8], plain[0x46]), (&0xC5DF_EB18_0225_A12Au64.to_le_bytes()[..], 0));
+        assert_eq!((&own[..8], own[0x46]), (&0x1F50_0350u64.to_le_bytes()[..], 1));
+        // Nothing else differs; the byte before and the one behind mean other things.
+        assert!((8..0xC0).filter(|i| *i != 0x46).all(|i| plain[i] == own[i]) && own[0x47] == 0);
+    }
+
+    #[test]
     fn a_hook_over_the_first_bytes_is_told_apart() {
         let game = CREATE_VEHICLE.1;
         assert_eq!(starts_as(&game, &game), Start::Same);
@@ -93,21 +104,42 @@ mod start_tests {
         let mut abs = game;
         abs[..14].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(starts_as(&abs, &game), Start::Hooked(14));
+        let mut far = game;
+        far[..12].copy_from_slice(&[0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xE0]);
+        assert_eq!(starts_as(&far, &game), Start::Hooked(12));
+        // The rest of the instruction the jump cut through left as int3.
+        let mut cut = jmp;
+        cut[5..8].fill(0xCC);
+        assert_eq!(starts_as(&cut, &game), Start::Hooked(5));
         let mut other = game;
         other[15] ^= 0xFF;
         assert_eq!(starts_as(&other, &game), Start::Other);
+        // A jump, but not in this function: the end is not the game's.
+        let mut elsewhere = jmp;
+        elsewhere[19] ^= 0xFF;
+        assert_eq!(starts_as(&elsewhere, &game), Start::Other);
     }
 }
 
 /// What [`CREATE_VEHICLE`] is given (0xC0 bytes; only what is not zero is named).
+///
+/// It begins with the model; or, with the byte at 0x46 set, with the number of one of the game's own versions of a car (a preset):
+/// the game finds kit and model there, puts its parts on before the car is there, and refuses one it does not know with status 3
+/// (read out of it 2026-12-31: 4AB91F0, 4AB8C31, 10F83F0).
 #[repr(C, align(16))]
 struct VehicleRequest([u8; 0xC0]);
 
 impl VehicleRequest {
-    fn new(model: u64, at: Vec3, heading: f32) -> VehicleRequest {
+    fn new(model: u64, preset: Option<u32>, at: Vec3, heading: f32) -> VehicleRequest {
         let mut r = [0u8; 0xC0];
         let mut put = |at: usize, b: &[u8]| r[at..at + b.len()].copy_from_slice(b);
-        put(0x00, &model.to_le_bytes());
+        match preset {
+            None => put(0x00, &model.to_le_bytes()),
+            Some(preset) => {
+                put(0x00, &u64::from(preset).to_le_bytes());
+                put(0x46, &[1]);
+            }
+        }
         put(0x1C, &(-1i32).to_le_bytes());
         put(0x20, &at.x.to_le_bytes());
         put(0x24, &at.y.to_le_bytes());
@@ -130,12 +162,13 @@ impl VehicleRequest {
 #[repr(C, align(16))]
 struct NoCallbacks([u64; 14]);
 
-/// Asks the title for a vehicle; its status (5: taken, 1: its queue is full).
+/// Asks the title for a vehicle, as its own version `preset` if there is one; its status (5: taken, 1: its queue is full, 3: it does
+/// not know it).
 ///
 /// # Safety
 /// On the script thread, the model loaded, in the image in which the function was [`there`].
-pub(super) unsafe fn vehicle(model: u64, at: Vec3, heading: f32) -> i32 {
-    let mut request = VehicleRequest::new(model, at, heading);
+pub(super) unsafe fn vehicle(model: u64, preset: Option<u32>, at: Vec3, heading: f32) -> i32 {
+    let mut request = VehicleRequest::new(model, preset, at, heading);
     let me = (&raw mut request).cast::<u8>();
     let callbacks = NoCallbacks([0; 14]);
     let mut status = 0i32;
@@ -146,7 +179,7 @@ pub(super) unsafe fn vehicle(model: u64, at: Vec3, heading: f32) -> i32 {
             std::mem::transmute(natives::base() + CREATE_VEHICLE.0);
         create(me, &callbacks, &mut status)
     };
-    tracing::info!(model = format_args!("{model:#x}"), number, status, "mod menu: vehicle asked for");
+    tracing::info!(model = format_args!("{model:#x}"), version = format_args!("{:08x}", preset.unwrap_or(0)), number, status, "mod menu: vehicle asked for");
     status
 }
 
@@ -272,6 +305,111 @@ const ADD_PART: Direct = Direct(
 pub(super) fn parts(car: Guid) -> Option<Vec<u32>> {
     let (_, _, keys) = parts_of(car).ok()?;
     Some(keys.into_iter().filter(|k| *k != 0 && !TRACKERS.iter().any(|(t, _)| t == k)).collect())
+}
+
+/// Fills in the question "the part that says what the plate reads" (48 bytes and a hash); no more than that.
+const PLATE_PART_ASKED: Direct = Direct(
+    0x550_9850,
+    [0x48, 0x89, 0xC8, 0x31, 0xC9, 0xC5, 0xF8, 0x57, 0xC0, 0x48, 0x8D, 0x15, 0xC0, 0x87, 0xED, 0x00, 0x48, 0x89, 0x48, 0x08],
+);
+/// Whether a part answering a question is on: (holder, question); the part is at +0x18 of the question then.
+const PART_ON: Direct = Direct(
+    0x4E6_8240,
+    [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD6, 0x8B, 0x52, 0x10, 0x48, 0x89, 0xCF, 0x83, 0xFA],
+);
+/// Where a car's plate text is in its holder (8 characters, no end mark), and the flags after it: bit 0 has the game draw the
+/// plate again, and it takes the bit away then (0x52E5220). While the first character is 0 the game has not made one up yet.
+const PLATE_TEXT: usize = 0x508;
+const PLATE_FLAGS: usize = 0x510;
+
+static PLATES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the plates can be read and changed ([`look_at_plates`] found the game's code as it should be).
+pub(super) fn plates_work() -> bool {
+    PLATES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Looks at the game code only the plates need; without it the rest of the mod goes on.
+///
+/// # Safety
+/// `base` is the title's mapped image, of 1.0.2.1.
+pub(super) unsafe fn look_at_plates(base: usize) {
+    // SAFETY: offsets in the mapped image's `.text`.
+    let fine = |d: &Direct| starts_as(unsafe { std::slice::from_raw_parts((base + d.0) as *const u8, d.1.len()) }, &d.1) != Start::Other;
+    let there = fine(&PLATE_PART_ASKED) && fine(&PART_ON);
+    if !there {
+        tracing::warn!("persistent cars: plates: off: the game's code is not what it should be");
+    }
+    PLATES.store(there, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The holder of `car`, when it is a vehicle's and there.
+fn holder_with_plate(car: Guid) -> Option<usize> {
+    let (holder, _, _) = parts_of(car).ok().filter(|_| plates_work())?;
+    let owner = super::read_u64(holder + 8).map(|o| o as usize & !15).filter(|o| *o != 0)?;
+    (super::read::<1>(owner + 0x30) == Some([2])).then_some(holder)
+}
+
+/// What the plate of `car` reads in its record, and the key of a part that says something else (that one is drawn then).
+pub(super) fn plate(car: Guid) -> Option<([u8; 8], Option<u32>)> {
+    #[repr(C, align(16))]
+    struct Question([u8; 0x80]);
+    let holder = holder_with_plate(car)?;
+    let text = super::read::<8>(holder + PLATE_TEXT)?;
+    let mut q = Question([0; 0x80]);
+    let me = (&raw mut q).cast::<u8>();
+    // SAFETY: both functions were looked at; the question has more room than they use, the holder is the car's.
+    let on = unsafe {
+        let ask: unsafe extern "C" fn(*mut u8) -> usize = std::mem::transmute(natives::base() + PLATE_PART_ASKED.0);
+        let is_on: unsafe extern "C" fn(usize, *mut u8) -> u8 = std::mem::transmute(natives::base() + PART_ON.0);
+        ask(me);
+        is_on(holder, me) != 0
+    };
+    let part = u64::from_le_bytes(q.0[0x18..0x20].try_into().unwrap_or_default()) as usize;
+    Some((text, on.then(|| read_u32(part + 0x20)).flatten().filter(|k| *k != 0)))
+}
+
+/// Has the plate of `car` read `text` and drawn again; `part`: the part that says otherwise, taken off first. Whether it was done.
+pub(super) fn set_plate(car: Guid, text: [u8; 8], part: Option<u32>) -> bool {
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    let Some(holder) = holder_with_plate(car) else { return false };
+    if let Some(key) = part {
+        // SAFETY: the function was [`there`]; the holder is a vehicle's ([`holder_with_plate`]).
+        unsafe {
+            let remove: unsafe extern "C" fn(usize, u32, u32) = std::mem::transmute(natives::base() + REMOVE_PART.0);
+            remove(holder, key, 0);
+        }
+    }
+    if super::read::<9>(holder + PLATE_TEXT).is_none() {
+        return false;
+    }
+    // SAFETY: just read; 8 bytes at a multiple of 8, as the game itself writes them, then its flag.
+    unsafe {
+        AtomicU64::from_ptr((holder + PLATE_TEXT) as *mut u64).store(u64::from_le_bytes(text), Ordering::Release);
+        AtomicU8::from_ptr((holder + PLATE_FLAGS) as *mut u8).fetch_or(1, Ordering::Release);
+    }
+    true
+}
+
+/// Has the game draw the plate of `car` again; whether it had drawn it since it was asked last (`None`: no such car).
+pub(super) fn draw_plate_again(car: Guid) -> Option<bool> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let holder = holder_with_plate(car)?;
+    super::read::<1>(holder + PLATE_FLAGS)?;
+    // SAFETY: as in [`set_plate`].
+    let was = unsafe { AtomicU8::from_ptr((holder + PLATE_FLAGS) as *mut u8).fetch_or(1, Ordering::AcqRel) };
+    Some(was & 1 == 0)
+}
+
+/// How many parts the game still has to put on `car` and to take off it: it does so once their files are there (its lists at
+/// +0x288 and +0x290 of the holder, each with its length at +0xC and room for 256).
+pub(super) fn parts_waiting(car: Guid) -> (u32, u32) {
+    let Ok((holder, _, _)) = parts_of(car) else { return (0, 0) };
+    let count = |at: usize| {
+        let list = super::read_u64(holder + at).unwrap_or(0) as usize;
+        if list == 0 { 0 } else { read_u32(list + 0xC).filter(|n| *n <= 256).unwrap_or(0) }
+    };
+    (count(0x288), count(0x290))
 }
 
 /// Puts on `car` each of `wanted` it lacks, through the game's own function; how many were put on.

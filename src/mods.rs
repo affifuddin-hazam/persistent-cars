@@ -10,7 +10,12 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod natives;
 mod kept;
+mod kits;
+mod lamps;
 mod loadout;
+mod lot;
+mod plates;
+mod prints;
 mod requests;
 mod seen;
 mod trunk;
@@ -29,6 +34,8 @@ struct Cars {
     travel: Option<Travel>,
     trunks: trunk::Trunks,
     loadouts: loadout::Loadouts,
+    lots: lot::Lots,
+    plates: plates::Plates,
 }
 
 static STATE: Mutex<Option<Cars>> = Mutex::new(None);
@@ -54,7 +61,14 @@ pub unsafe fn start(base: usize) -> bool {
     // SAFETY: the caller's image.
     let direct = unsafe { requests::there(base) };
     // Every native but these few (each used only when found) must be there.
-    const OPTIONAL: [&str; 22] = [
+    const OPTIONAL: [&str; 36] = [
+        "SHAPE_TEST_LOS",
+        "GET_SHAPE_TEST_RESULT",
+        "DRAW_LIGHT_WITH_RANGE",
+        "GET_CLOCK_HOURS",
+        "GET_PED_NEARBY_PEDS",
+        "GET_ENTITY_BONE_INDEX_BY_NAME",
+        "GET_WORLD_POSITION_OF_ENTITY_BONE",
         "GET_TRANSPORT_CONFIG_FLAG",
         "SET_TRANSPORT_CONFIG_FLAG",
         "GET_ENTITY_ROTATION",
@@ -71,19 +85,28 @@ pub unsafe fn start(base: usize) -> bool {
         "ITEM_CHILD",
         "ITEM_COUNT_WITH_GUID",
         "DECOR_GET_BOOL",
+        "DECOR_GET_INT",
         "DECOR_REMOVE",
         "SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER",
         "SET_VEHICLE_INFLUENCES_WANTED_LEVEL",
         "SET_VEHICLE_IS_STOLEN",
         "IS_VEHICLE_STOLEN",
         "GET_PLAYERS_LAST_VEHICLE",
+        "RENDERED_CAM_COORD",
+        "RENDERED_CAM_ROT",
+        "RENDERED_CAM_FOV",
+        "SCREEN_COORD_FROM_WORLD",
+        "GET_PED_IN_VEHICLE_SEAT",
+        "IS_ENTITY_DEAD",
     ];
     let needed: Vec<_> = natives::ALL.iter().filter(|(name, n)| !natives::has(*n) && !OPTIONAL.contains(name)).map(|(name, _)| *name).collect();
     if !direct || !needed.is_empty() {
         tracing::warn!(direct, ?needed, "persistent cars: off: the game's code is not what it should be");
         return false;
     }
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cars { kept_cars: kept::Kept::from_file(), ..Cars::default() });
+    // SAFETY: the caller's image.
+    unsafe { requests::look_at_plates(base) };
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cars { kept_cars: kept::Kept::from_file(), plates: plates::Plates::from_file(), ..Cars::default() });
     // SAFETY: the caller's image, checked above.
     unsafe { trunk::hook(base) };
     tracing::info!(base = format_args!("{base:#x}"), not_found = ?bad, "persistent cars: ready");
@@ -92,6 +115,7 @@ pub unsafe fn start(base: usize) -> bool {
 
 /// Takes the trunk hook off (before an unload).
 pub fn unhook() {
+    plates::close_link();
     trunk::unhook();
 }
 
@@ -109,6 +133,7 @@ pub fn tick() {
     });
     if ran.is_err() {
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        plates::close_link();
         tracing::error!("persistent cars: failed; off for this run");
     }
 }
@@ -119,7 +144,7 @@ const LOCAL_PLAYER: usize = 0xAB5_6E38;
 /// The time and the size in the headers of `game_scarlett_master.exe` 1.0.2.1 (every offset used here is in that size).
 const VERSION: (u32, u32) = (0x6AF7_83D4, 0x0B06_D000);
 
-/// Whether the image at `base` is [`VERSION`]; what it is otherwise.
+/// Whether the image at `base` is [`VERSION`], or that with more after it; what it is otherwise.
 ///
 /// # Safety
 /// `size` bytes are mapped at `base`, the headers first.
@@ -129,7 +154,9 @@ unsafe fn version(base: usize, size: usize) -> Result<(), (u32, u32)> {
     let u32_at = |at: usize| head.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let pe = (u32_at(0x3C) as usize).min(0xF00);
     let found = (u32_at(pe + 8), u32_at(pe + 24 + 56));
-    if found == VERSION && size >= VERSION.1 as usize { Ok(()) } else { Err(found) }
+    // Tequila runs the game from its own exe: the game with sections added after its last one. The build time stays,
+    // the size grows, and the game's part is where it was. (The natives' own code is checked next, by `natives::find`.)
+    if found.0 == VERSION.0 && found.1 >= VERSION.1 && size >= VERSION.1 as usize { Ok(()) } else { Err(found) }
 }
 
 /// The size the image at `base` says it has.
@@ -181,7 +208,7 @@ const MENU_CONTROLS: [&str; 18] = [
     "INPUT_ENTER",
 ];
 
-/// A sound of `<NAME>/sounds` (`open` when the menu opens, `move` for each step and choice; the user's sounds,
+/// A sound of `<NAME>/sounds` (`open` when the menu opens, `move` for each step and choice; own sounds,
 /// 2026-12-10), played without waiting. Read once; nothing when the file isn't there (GhostMenu has none).
 fn sound(name: &'static str) {
     use std::collections::HashMap;
@@ -212,6 +239,10 @@ pub struct CarsView {
     /// The car you are in: its model, and its slot when it is a kept car.
     pub riding: Option<(u64, Option<usize>)>,
     pub cars: Vec<CarLine>,
+    /// The parking spots around you, drawn on the ground while Set parking slots here is picked.
+    pub lot: Option<std::sync::Arc<crate::bays::Lot>>,
+    /// How bright the lamps under the cars are (1 to [`lamps::MOST`], 0: the light is painted); `None`: there are no lamps here.
+    pub light: Option<usize>,
 }
 
 /// One kept car in MY CARS.
@@ -226,6 +257,9 @@ pub struct CarLine {
 }
 
 static CAR_MENU: Mutex<Option<CarsView>> = Mutex::new(None);
+
+/// The brightest step of the lamps under the cars.
+pub const MOST_LIGHT: usize = lamps::MOST;
 
 pub fn car_menu() -> Option<CarsView> {
     CAR_MENU.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -434,16 +468,29 @@ impl Cars {
             // The load banner's clock: from when you are first in the world.
             SHOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(now);
             self.kept_cars.tick(ped, now);
+            // Before the trunks are renamed and looked at below: the spot a car is saved under may change here.
+            if let Some(Ok(w) | Err(w)) = self.kept_cars.parked_by_you(ped, now) {
+                say(w);
+            }
             for car in self.kept_cars.out() {
                 if !self.yours.contains(&car) {
                     self.keep_yours(car);
                 }
             }
+            if let Some(car) = self.plates.tick(&mut self.kept_cars, ped, now) {
+                self.keep_yours(car);
+            }
             self.hold_yours(now);
+            let moved = self.kept_cars.moved_trunks();
+            if !moved.is_empty() {
+                self.trunks.rename(&moved);
+            }
             let cars = self.kept_cars.trunk_cars();
             self.trunks.tick(&cars, now);
             let out = self.kept_cars.out();
             self.loadouts.tick(&out, now);
+        } else {
+            self.kept_cars.not_driving();
         }
         self.travel(ped, now);
         self.blinkers(ped);
@@ -471,6 +518,8 @@ impl Cars {
                     v.row = (v.row + 1) % rows;
                 } else if pressed(4) && n > 0 {
                     (v.card, v.action) = (1, 0);
+                } else if pressed(3) && v.light.is_some() {
+                    self.lots.lamps.next();
                 } else if pressed(5) {
                     let car = vehicle_of(ped).filter(|c| exists(*c)).ok_or_else(|| "Get into a car first".to_owned());
                     words = Some(match v.row {
@@ -534,6 +583,16 @@ impl Cars {
             if v.cars.is_empty() {
                 v.card = 0;
             }
+            (v.lot, v.light) = (None, None);
+        }
+        match view.as_mut().filter(|v| v.card == 0 && crate::draw::CAR_ROWS[v.row] == "slots") {
+            Some(v) => {
+                let from = Instant::now();
+                v.lot = self.lots.look(ped, &self.kept_cars, now).map(std::sync::Arc::new);
+                self.lots.lamps.worked(from.elapsed());
+                v.light = self.lots.here().then(|| self.lots.lamps.step()).flatten();
+            }
+            None => self.lots.close(),
         }
         let after = view.as_ref().map(|v| (v.card, v.row, v.pick, v.action));
         if before.is_some() && after.is_some() && (after != before || pressed(5)) {
@@ -698,5 +757,38 @@ impl Cars {
             }
             make_yours(car);
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    /// The first page of an exe with this build time and size.
+    fn head(time: u32, size: u32) -> Vec<u8> {
+        let mut page = vec![0u8; 0x1000];
+        page[0x3C..0x40].copy_from_slice(&0x180u32.to_le_bytes());
+        page[0x188..0x18C].copy_from_slice(&time.to_le_bytes());
+        page[0x1D0..0x1D4].copy_from_slice(&size.to_le_bytes());
+        page
+    }
+
+    fn check(time: u32, size: u32) -> Result<(), (u32, u32)> {
+        let page = head(time, size);
+        // SAFETY: a page of our own; only the headers are read.
+        unsafe { version(page.as_ptr() as usize, size as usize) }
+    }
+
+    #[test]
+    fn the_game_is_known_alone_and_with_sections_added() {
+        assert_eq!(check(VERSION.0, VERSION.1), Ok(()));
+        assert_eq!(check(VERSION.0, 0x0B07_3000), Ok(()), "tequila.exe");
+    }
+
+    #[test]
+    fn another_build_or_a_shorter_exe_is_not() {
+        assert_eq!(check(VERSION.0 + 1, VERSION.1), Err((VERSION.0 + 1, VERSION.1)));
+        assert_eq!(check(VERSION.0 + 1, 0x0B07_3000), Err((VERSION.0 + 1, 0x0B07_3000)));
+        assert_eq!(check(VERSION.0, VERSION.1 - 0x1000), Err((VERSION.0, VERSION.1 - 0x1000)));
     }
 }

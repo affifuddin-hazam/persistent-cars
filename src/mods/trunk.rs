@@ -349,7 +349,33 @@ fn diff(before: &[u32], now: &[u32]) -> (Vec<u32>, Vec<u32>) {
     (added, left)
 }
 
+/// `map` with the names in `moved` ((was, now)) changed, all at once: two may have swapped.
+fn renamed<T>(mut map: HashMap<String, T>, moved: &[(String, String)]) -> HashMap<String, T> {
+    let taken: Vec<_> = moved.iter().filter_map(|(was, now)| map.remove(was).map(|v| (now.clone(), v))).collect();
+    map.extend(taken);
+    map
+}
+
 impl Trunks {
+    /// Kept cars got other spots: their saved trunks go along ((was, now); they may have swapped spots).
+    pub(super) fn rename(&mut self, moved: &[(String, String)]) {
+        let to = |key: &str| moved.iter().find(|(was, _)| was == key).map(|(_, now)| now.clone());
+        let saved = self.saved.get_or_insert_with(load);
+        let with_items = moved.iter().filter(|(was, _)| saved.contains_key(was)).count();
+        tracing::info!(cars = moved.len(), with_items, "trunks: kept cars got other spots, their trunks go along");
+        *saved = renamed(std::mem::take(saved), moved);
+        if with_items > 0 {
+            store(saved);
+        }
+        self.live = renamed(std::mem::take(&mut self.live), moved);
+        self.last_group = renamed(std::mem::take(&mut self.last_group), moved);
+        for (key, _, _) in &mut self.pending {
+            if let Some(now) = to(key) {
+                *key = now;
+            }
+        }
+    }
+
     /// Every 2 s: copies stowed into kept cars are matched to their items, items taken out drop theirs, and a kept
     /// car that came back with an empty trunk gets its items again.
     pub(super) fn tick(&mut self, cars: &[(String, Option<Guid>)], now: Instant) {
@@ -498,5 +524,19 @@ mod tests {
     fn trunk_changes_are_counted_as_multisets() {
         assert_eq!(diff(&[1, 2, 2], &[2, 3]), (vec![3], vec![1, 2]));
         assert_eq!(diff(&[], &[5]), (vec![5], vec![]));
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn swapped_spots_swap_trunks() {
+        let group = |hash| Group { hash, adds: Vec::new() };
+        let saved = HashMap::from([("a".to_string(), vec![group(1)]), ("b".to_string(), vec![group(2)])]);
+        let moved = [("a".to_string(), "b".to_string()), ("b".to_string(), "c".to_string())];
+        let now = renamed(saved, &moved);
+        assert_eq!((now.len(), now["b"][0].hash, now["c"][0].hash), (2, 1, 2));
     }
 }

@@ -12,6 +12,9 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+sys.path.insert(0, str(Path(__file__).parent))
+import light_art  # noqa: E402
+
 K = 3
 FONT = 'C:/Windows/Fonts/BarlowCondensed-{}.ttf'
 WHITE = (250, 250, 252, 255)
@@ -251,6 +254,13 @@ def main():
         bd.rounded_rectangle((0, 0, b.width - 1, b.height - 1), radius=px(4), fill=(16, 13, 24, 220))
         bd.text((b.width / 2, b.height / 2 + px(0.5)), str(n), font=f('ExtraBold', 11), fill=WHITE, anchor='mm')
         out.save(f'badge-{n}', b)
+        # The same number on the ground, at its parking spot (style A, 2026-12-29).
+        s = Image.new('RGBA', (px(32), px(32)), (0, 0, 0, 0))
+        d = ImageDraw.Draw(s)
+        d.ellipse((1, 1, px(32) - 2, px(32) - 2), fill=PANEL)
+        d.ellipse((px(2.6), px(2.6), px(32 - 2.6), px(32 - 2.6)), fill=PINK)
+        d.text((px(16), px(16)), str(n), font=f('ExtraBold', 22 if n < 10 else 19), fill=INK, anchor='mm')
+        out.save(f'spot-{n}', s)
         out.save(f'loc-home-{n}', words(f'Safehouse  ·  slot {n}', 'Medium', 15, GREY, height=20))
     out.save('loc-in', words('You are in it', 'Medium', 15, GREY, height=20))
     out.save('loc-out', words('Out on the streets', 'Medium', 15, GREY, height=20))
@@ -308,6 +318,7 @@ def main():
             out.save('banner', ui_art.banner(im, art))
         else:
             out.save('banner', banner(art))
+    light_art.save(out.folder)  # no sizes: they are stretched
     (out.folder / 'sizes.txt').write_text('\n'.join(out.sizes) + '\n', encoding='ascii')
     print('made', len(out.sizes), 'pictures for', len(cars), 'cars in', out.folder)
 

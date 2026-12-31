@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetClientRect, GetWindowThreadProcessId, IsWindowVisible,
 };
 
+use crate::bays;
 use crate::vh::Hook;
 
 const TEXT: u32 = 0xF2F2_F6FF;
@@ -29,22 +30,46 @@ pub struct Art {
     /// The ui pictures: name to texture (-1: none), and their sizes.
     ui: HashMap<String, i32>,
     sizes: Option<HashMap<String, (f32, f32)>>,
+    ground: Ground,
+    /// The pictures of a spot of light by colour (-1: none); empty: not asked for yet.
+    light: Vec<i32>,
+}
+
+/// The parking bays as last worked out: the same again as long as nothing moves.
+#[derive(Default)]
+struct Ground {
+    of: Option<(std::sync::Arc<bays::Lot>, (f32, f32))>,
+    painted: Option<bays::Painted>,
+    /// How often they were worked out since the row was picked, the longest it took (ms) and the most pieces.
+    times: u32,
+    longest: f64,
+    most: usize,
+}
+
+/// One of our pictures as ViceHook's texture, by its whole path: a name alone ViceHook looks for beside ViceHook.dll,
+/// and a layer may load this plugin from another folder (the menu then opened with nothing in it). -1: no such file.
+fn picture(hook: &Hook, file: &str) -> i32 {
+    picture_path(&crate::plugin_dir(), file).map_or(-1, |path| (hook.create_texture)(path.as_ptr()))
+}
+
+/// Where `file` is under `dir`, for ViceHook (UTF-8); `None` if it is not there.
+fn picture_path(dir: &std::path::Path, file: &str) -> Option<CString> {
+    let path = dir.join(file);
+    if !path.is_file() {
+        return None;
+    }
+    CString::new(path.to_str().unwrap_or(file)).ok()
 }
 
 impl Art {
     pub fn load() -> Art {
-        Art { window: (1920.0, 1080.0), looked: None, cars: HashMap::new(), ui: HashMap::new(), sizes: None }
+        Art { window: (1920.0, 1080.0), looked: None, cars: HashMap::new(), ui: HashMap::new(), sizes: None, ground: Ground::default(), light: Vec::new() }
     }
 
     /// The photo of `model` (`PersistentCars\cars\<model as 16 hex digits>.png`), made the first time it is asked for.
     fn car(&mut self, hook: &Hook, model: u64) -> Option<i32> {
         let texture = *self.cars.entry(model).or_insert_with(|| {
-            let name = format!("{}\\cars\\{model:016X}.png", crate::NAME);
-            if !crate::plugin_dir().join(&name).is_file() {
-                return -1;
-            }
-            let path = CString::new(name).expect("no NUL");
-            (hook.create_texture)(path.as_ptr())
+            picture(hook, &format!("{}\\cars\\{model:016X}.png", crate::NAME))
         });
         (texture >= 0).then_some(texture)
     }
@@ -65,14 +90,16 @@ impl Art {
         });
         let (sw, sh) = *sizes.get(name)?;
         let texture = *self.ui.entry(name.to_owned()).or_insert_with(|| {
-            let file = format!("{}\\ui\\{name}.png", crate::NAME);
-            if !crate::plugin_dir().join(&file).is_file() {
-                return -1;
-            }
-            let path = CString::new(file).expect("no NUL");
-            (hook.create_texture)(path.as_ptr())
+            picture(hook, &format!("{}\\ui\\{name}.png", crate::NAME))
         });
         (texture >= 0).then_some((texture, sw, sh))
+    }
+
+    /// The pictures of a spot of light (`light-<colour>`, tools/light_art.py).
+    fn light(&mut self, hook: &Hook) {
+        if self.light.is_empty() {
+            self.light.extend((0..=bays::TONES).map(|n| picture(hook, &format!("{}\\ui\\light-{n}.png", crate::NAME))));
+        }
     }
 
     fn window(&mut self) -> (f32, f32) {
@@ -210,6 +237,61 @@ fn keys_line(hook: &Hook, art: &mut Art, mut x: f32, mid: f32, parts: &[(&[u8], 
     }
 }
 
+/// The parking spots around you on the ground, under the menu. Whether they could be drawn.
+fn parking_bays(hook: &Hook, art: &mut Art, lot: &std::sync::Arc<bays::Lot>) -> bool {
+    let (w, h) = art.window();
+    let u = h / 1013.0;
+    let (x0, y0) = CARS_AT;
+    // The lines end a little under the card, whose corners are round.
+    let under = 9.0;
+    let card = [x0 + under, y0 + under, x0 + CARS_W - under, y0 + cars_card_h(hook, art) - under].map(|v| f64::from(v * u));
+    art.light(hook);
+    let g = &mut art.ground;
+    if g.of.as_ref().is_none_or(|(l, size)| *size != (w, h) || **l != **lot) {
+        let from = Instant::now();
+        g.painted = bays::paint(lot, f64::from(w), f64::from(h), &[card]);
+        g.of = Some((lot.clone(), (w, h)));
+        let ms = from.elapsed().as_secs_f64() * 1000.0;
+        g.times += 1;
+        g.longest = g.longest.max(ms);
+        if let Some(p) = &g.painted {
+            g.most = g.most.max(p.pieces.len());
+        }
+        if g.times == 1 {
+            let (pieces, off) = g.painted.as_ref().map_or((0, -1.0), |p| (p.pieces.len(), p.off));
+            let light = art.light.iter().filter(|t| **t >= 0).count();
+            tracing::info!(spots = lot.bays.len(), hiding = lot.solids.len(), pieces, light, ms, off, w, h, eye = ?lot.eye, "parking bays: on the ground");
+        }
+    }
+    let Some(p) = &g.painted else { return false };
+    for b in &p.pieces {
+        match b {
+            bays::Piece::Bar { at: [x, y, bw, bh], rgba } => (hook.draw_rect)(x / w, y / h, bw / w, bh / h, *rgba),
+            bays::Piece::Spot { at: [x, y, bw, bh], tone, strong } => {
+                let texture = art.light[usize::from(*tone)];
+                if texture >= 0 {
+                    (hook.draw_image)(texture, x / w, y / h, bw / w, bh / h, *strong);
+                }
+            }
+        }
+    }
+    let numbers = p.numbers.clone();
+    for (n, at, strong) in numbers {
+        if let Some(p) = art.ui(hook, &format!("spot-{}", n.min(12))) {
+            put(hook, w, h, p, at[0] as f32 - p.1 * u / 2.0, at[1] as f32 - p.2 * u / 2.0, u, strong);
+        }
+    }
+    true
+}
+
+/// The bays are not shown (any more): what they took is told once.
+pub fn bays_over(art: &mut Art) {
+    let g = std::mem::take(&mut art.ground);
+    if g.times > 0 {
+        tracing::info!(times = g.times, longest_ms = g.longest, most_pieces = g.most, "parking bays: put away");
+    }
+}
+
 /// The height of the CARS card.
 fn cars_card_h(hook: &Hook, art: &mut Art) -> f32 {
     size_of(hook, art, "cars-card").1
@@ -221,6 +303,14 @@ pub fn cars_menu(hook: &Hook, art: &mut Art, v: &crate::mods::CarsView) {
     let pen = Pen { hook, w, h };
     let (x0, y0) = CARS_AT;
     let k = crate::keys::get();
+    // The ground first; MY CARS would cover most of it.
+    let ground = match &v.lot {
+        Some(lot) => parking_bays(hook, art, lot),
+        None => {
+            bays_over(art);
+            false
+        }
+    };
     // ---- the CARS card
     at(hook, art, "cars-card", x0, y0);
     let count = format!("count-{}", v.kept.min(12));
@@ -265,9 +355,18 @@ pub fn cars_menu(hook: &Hook, art: &mut Art, v: &crate::mods::CarsView) {
             at(hook, art, &value, x0 + CARS_W - 28.0 - vw, mid - vh / 2.0);
         }
     }
+    // How bright the lamps under the cars are, and the key for it: under the card, where a notice shows for its few seconds.
+    if let (true, Some(step), false) = (ground, v.light, crate::mods::notice().is_some()) {
+        let key = crate::keys::label(k.left);
+        let words = if step == 0 { format!("{key}: painted light") } else { format!("{key}: light {step} of {}", crate::mods::MOST_LIGHT) };
+        cars_notice(hook, art, &words, true);
+    }
     let foot = y0 + cars_card_h(hook, art) - 24.0;
     keys_line(hook, art, x0 + 22.0, foot, &[(&[k.up, k.down], "f-move"), (&[k.left, k.right], "f-card"), (&[k.menu], "f-close")]);
 
+    if ground {
+        return;
+    }
     // ---- the MY CARS card
     let cx = x0 + CARS_W + 16.0;
     let n = v.cars.len().min(12);
@@ -347,4 +446,23 @@ pub fn cars_notice(hook: &Hook, art: &mut Art, words: &str, menu_open: bool) {
     pen.rect(x, (mid - 18.0) * u, width, 36.0 * u, 0x100D_18EE);
     pen.rect(x, (mid - 18.0) * u, 3.0 * u, 36.0 * u, 0x3CDC_BEFF);
     pen.text(words, x + 16.0 * u, mid * u, px, TEXT, 0);
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_named_by_its_whole_path() {
+        // A folder name with letters outside ASCII, as in a player's user name.
+        let dir = std::env::temp_dir().join(format!("{} \u{e9}\u{416} {}", crate::NAME, std::process::id()));
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::write(dir.join("ui").join("logo.png"), b"png").unwrap();
+        let found = picture_path(&dir, "ui\\logo.png").map(|p| p.to_str().unwrap().to_owned());
+        let missing = picture_path(&dir, "ui\\none.png");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let found = found.expect("the file is there");
+        assert!(std::path::Path::new(&found).is_absolute() && found.ends_with("\\ui\\logo.png"), "{found}");
+        assert_eq!(missing, None);
+    }
 }

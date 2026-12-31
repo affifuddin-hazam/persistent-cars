@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 
+mod bays;
 mod catalog;
 mod draw;
 mod keys;
@@ -15,9 +17,11 @@ mod mods;
 mod vh;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
+use windows_sys::Win32::System::LibraryLoader::{
+    DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleFileNameW, GetModuleHandleExW,
+};
 use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows_sys::Win32::System::Threading::{CreateMutexW, CreateThread, GetCurrentProcessId};
 
 static MODULE: AtomicIsize = AtomicIsize::new(0);
 static ONE: AtomicIsize = AtomicIsize::new(0);
@@ -41,8 +45,10 @@ pub(crate) fn plugin_dir() -> PathBuf {
 }
 
 fn log_to_file() {
-    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(plugin_dir().join(format!("{NAME}.log")));
-    if let Ok(file) = file {
+    let path = plugin_dir().join(format!("{NAME}.log"));
+    // Emptied, then only added to: two copies of the plugin may write to it (`wait_for_hook`).
+    let _ = std::fs::File::create(&path);
+    if let Ok(file) = std::fs::OpenOptions::new().append(true).open(path) {
         let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(Mutex::new(file)).try_init();
     }
 }
@@ -67,6 +73,66 @@ fn first_copy() -> bool {
     true
 }
 
+/// Registers the plugin with ViceHook.
+fn start(hook: &vh::Hook, module: HMODULE) {
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), dir = %plugin_dir().display(), hook = format_args!("{:#08x}", (hook.version)()), "persistent cars: loaded");
+    (hook.keyboard_register)(on_key);
+    if let Some(register) = hook.unload_register {
+        register(module, on_unload);
+    }
+    (hook.script_register)(module, script_main);
+    REGISTERED.store(true, Ordering::Relaxed);
+}
+
+/// Loaded before ViceHook (by the layer, or an ASI loader): starts once ViceHook is there. ViceHook 0.9.1 and newer load
+/// no plugin that is loaded already, so nobody else would start this one; an older ViceHook loads a copy of its own,
+/// and then this one stays idle ([`first_copy`]).
+unsafe extern "system" fn wait_for_hook(_: *mut core::ffi::c_void) -> u32 {
+    // SAFETY: an address in our own module, which then stays loaded: nothing unloads it while this waits.
+    unsafe {
+        let mut us = std::ptr::null_mut();
+        let from = GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
+        if GetModuleHandleExW(from, wait_for_hook as *const () as *const u16, &mut us) == 0 {
+            return 0;
+        }
+    }
+    let _ = std::panic::catch_unwind(|| {
+        let since = Instant::now();
+        let mut told = false;
+        loop {
+            match vh::bind() {
+                // ViceHook loads the plugins beside it right after it found the game.
+                Some(hook) if !(hook.game_base)().is_null() => {
+                    std::thread::sleep(HOOK_LOADS);
+                    if first_copy() {
+                        if !told {
+                            log_to_file();
+                        }
+                        tracing::info!(waited_s = since.elapsed().as_secs(), "loaded before ViceHook, which is there now");
+                        start(hook, MODULE.load(Ordering::Relaxed) as HMODULE);
+                    }
+                    return;
+                }
+                None if !told && since.elapsed() > Duration::from_secs(20) => {
+                    told = true;
+                    log_to_file();
+                    tracing::warn!(
+                        version = env!("CARGO_PKG_VERSION"),
+                        dir = %plugin_dir().display(),
+                        "ViceHook.dll isn't loaded, so the mod can't start yet: put {NAME}.asi and the {NAME} folder beside ViceHook.dll"
+                    );
+                }
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    0
+}
+
+/// How long ViceHook is given to load the plugins beside it.
+const HOOK_LOADS: Duration = Duration::from_secs(5);
+
 #[unsafe(no_mangle)]
 extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut core::ffi::c_void) -> i32 {
     match reason {
@@ -74,19 +140,21 @@ extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut core::ffi::c_vo
             MODULE.store(module as isize, Ordering::Relaxed);
             // SAFETY: our own module.
             unsafe { DisableThreadLibraryCalls(module) };
-            // Loaded by a layer before ViceHook (a runner's own mods loader): this copy stays idle.
-            let Some(hook) = vh::bind() else { return 1 };
-            if !first_copy() {
-                return 1;
+            match vh::bind() {
+                Some(hook) => {
+                    if first_copy() {
+                        log_to_file();
+                        start(hook, module);
+                    }
+                }
+                // SAFETY: a plain call; the thread runs once Windows is done loading us.
+                None => unsafe {
+                    let thread = CreateThread(std::ptr::null(), 0, Some(wait_for_hook), std::ptr::null(), 0, std::ptr::null_mut());
+                    if !thread.is_null() {
+                        CloseHandle(thread);
+                    }
+                },
             }
-            log_to_file();
-            tracing::info!(version = env!("CARGO_PKG_VERSION"), dir = %plugin_dir().display(), hook = format_args!("{:#08x}", (hook.version)()), "persistent cars: loaded");
-            (hook.keyboard_register)(on_key);
-            if let Some(register) = hook.unload_register {
-                register(module, on_unload);
-            }
-            (hook.script_register)(module, script_main);
-            REGISTERED.store(true, Ordering::Relaxed);
         }
         DLL_PROCESS_DETACH => {
             mods::unhook();
@@ -144,6 +212,7 @@ extern "C" fn script_main() {
                 (hook.block_input)(vh::BLOCK_KEYBOARD | vh::BLOCK_PAD_NAV);
                 draw::cars_menu(hook, &mut art, view);
             } else {
+                draw::bays_over(&mut art);
                 draw::cars_banner(hook, &mut art, mods::shown_since());
             }
             if let Some(words) = mods::notice() {

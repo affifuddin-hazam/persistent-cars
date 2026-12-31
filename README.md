@@ -12,13 +12,16 @@
 - **With their mods.** A kept car's parts (body kit, wheels, and the rest the game keeps as parts) are saved while you
   drive it, so a mod shop visit is remembered, and put back when it comes.
 - **Parking slots.** Park your cars at the safehouse the way you like and choose Set parking slots here once: those
-  spots become the slots, cars and bikes kept apart.
+  spots become the slots, cars and bikes kept apart. While that row is highlighted, every spot lights up on the ground,
+  with lamps under your parked cars (the left key sets how bright, 1 to 5).
+- **Park and it's saved.** Drive a car onto a free spot and get out: it is a kept car now.
+- **Spot taken?** If another car stands on a kept car's spot, it takes a free one.
 - **Where are my cars.** The MY CARS card lists every kept car with its photo: parked at the safehouse, out on the
   streets, or away, how far and which way. For the picked car: **Show on map**, **Teleport there** (with your car if
   you are in one) or **Bring it here**.
 - **Stash bags stay in the trunk.** A stash bag stowed in a kept car, money and all, is still in its trunk when you
   load in again. Open the trunk from outside; no need to get in first.
-- **LOADOUT at the trunk** (from v1.2.0, not released yet). Open a kept car's trunk and the game's own weapon wheel button
+- **LOADOUT at the trunk.** Open a kept car's trunk and the game's own weapon wheel button
   is there, as at its personal cars.
 - **Blinkers.** U and O work the left and right blinker of the car you sit in (both for hazards).
 - **Copies cleaned up.** Remove extra copies deletes doubles of your kept cars the game or a reload left behind.
@@ -35,13 +38,14 @@
 
 ## Requirements
 
-- GTA VI (Xbox Series build 1.0.2.1) running on PC through **larp**, **VODKA** or another VIctory-based layer.
+- GTA VI (Xbox Series build 1.0.2.1) running on PC through **Tequila** (native mode too), **VODKA**, **larp** or another
+  VIctory-based layer.
 - **[ViceHook](https://github.com/0x000NULL/vicehook/releases/latest) 0.10 or newer**, installed in the layer's `mods`
   folder.
 
 ## Install
 
-1. Download `PersistentCars-v1.1.0.zip` from [Releases](../../releases).
+1. Download `PersistentCars-v1.2.0.zip` from [Releases](../../releases).
 2. Copy what's in its `mods` folder (`PersistentCars.asi` and the `PersistentCars` folder) into your layer's `mods`
    folder, next to `ViceHook.dll`.
 3. Start the game. A small banner shows top left when the mod has loaded.
@@ -56,6 +60,7 @@
 
 - **F2**: open / close the menu
 - **Up / Down**: move in a card
+- **Left**, on Set parking slots here: how bright the parking lamps are
 - **Left / Right**: switch between the CARS card and MY CARS, and between the picked car's buttons
 - **Enter**: choose
 - **Backspace**: close
@@ -78,6 +83,7 @@ and Persistent Bodyguard F3.
 - `PersistentCars\kept-cars.tsv`: your kept cars (model, where it was kept, its parts, where you last left it)
 - `PersistentCars\kept-slots.txt`: your parking slots (position, facing, car or bike)
 - `PersistentCars\kept-trunks.tsv`: what's stowed in your kept cars' trunks
+- `PersistentCars\parking-light.txt`: how bright the lamps under your parked cars are, by day and in the dark
 - `PersistentCars.log`: what the mod did, for bug reports
 
 ## Known issues
@@ -113,7 +119,7 @@ tools.
 3. Copy it, and the `data\PersistentCars` folder, into your layer's `mods` folder next to `ViceHook.dll`.
 
 The menu pictures in `data\PersistentCars\ui` are made by `tools\cars_ui_art.py` (Python with Pillow):
-`python tools\cars_ui_art.py data\PersistentCars\ui src\catalog.rs art`.
+`python tools\cars_ui_art.py data\PersistentCars\ui src\catalog.rs art`; the light on the ground by `tools\light_art.py`.
 
 `cargo test --release` runs the unit tests (no game needed).
 
